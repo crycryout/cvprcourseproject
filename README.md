@@ -2,6 +2,8 @@
 
 **项目已完成：300组真实图像serving实验、12组完整留出集精度评估、6组Torch profile与Nsight实测。**
 
+课程论文：[CVPR 2027 双栏 PDF](paper/CISC8005-CVPR-Paper.pdf) · [LaTeX 源码与编译说明](paper/README.md)。
+
 英文报告：[9页PDF](results/report.pdf) · [Markdown全文](docs/REPORT.md)。证据索引见[results/README.md](results/README.md)，验收记录见[docs/STATUS.md](docs/STATUS.md)。
 
 以固定预训练DETR为视觉工作负载，在单张完整NVIDIA H800 PCIe上实现CUDA Graph bucket、固定buffer pool、CPU–GPU流水线和截止时间感知批处理。输入为真实COCO图像，输出为原图坐标检测框；请求流量是合成的开放环periodic/Poisson/burst，不是生产流量。项目不训练新模型，不声称Graph、EDF或流水线本身具有新颖性。

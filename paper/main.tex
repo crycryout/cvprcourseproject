@@ -1,0 +1,258 @@
+% CISC8005 manuscript using the official CVPR 2027 author kit.
+\documentclass[10pt,twocolumn,letterpaper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[review]{cvpr}
+\definecolor{cvprblue}{rgb}{0.21,0.49,0.74}
+\usepackage[pagebackref,breaklinks,colorlinks,allcolors=cvprblue]{hyperref}
+
+\def\confName{CVPR}
+\def\confYear{2027}
+\title{DETR Serving on NVIDIA H800: CUDA Graphs, Pipelining, and Deadline-Aware Batching}
+\author{Anonymous}
+\graphicspath{{figures/}{../results/figures/}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Online object detection must preserve detection quality while meeting request deadlines. We implement a serving runtime for pretrained DETR on one NVIDIA H800 PCIe, combining CUDA Graph replay, fixed buffer pools, and a CPU--GPU pipeline. We compare tuned FIFO batching with earliest-deadline-first ordering and a heuristic that checks batch feasibility against measured service times. Across 300 real-image serving runs with synthetic open-loop arrivals, we measure from scheduled arrival of compressed image bytes through CPU-ready detections. Twelve independent evaluations on a held-out 4,000-image subset of COCO validation retain eager batch-one AP of 36.312 within 0.000112 percentage points. Graph replay shortens the isolated batch-one forward span, and the pipelined execution raises completion under load. Deadline feasibility, however, lowers mean on-time goodput from 33.955 to 19.580 requests/s across 36 paired settings. Its mean realized batch occupancy is 1.027, compared with 2.832 for tuned FIFO. A matched queue-order control and stage measurements identify small batches and queue buildup as features of the regression.
+\end{abstract}
+
+\section{Introduction}
+A detector deployed as a service consumes encoded images and returns classes, scores, and boxes in original-image coordinates. A request includes CPU decoding and resizing, queueing, host submission, device execution, memory transfers, and CPU postprocessing. An improvement in the detector's device forward can change only one part of this path. At high load, admission and queueing can determine whether the result reaches the consumer on time, even when the model's detections are unchanged.
+
+DETR~\cite{carion2020detr} provides a concrete workload for studying this interaction. We preserve its pretrained weights and use one deployment input contract for all methods. Replaying fixed-shape forwards with CUDA Graphs can reduce repeated kernel submission. A buffer pool can also let input or output copies from one batch overlap compute from another. Batch formation makes this execution path more efficient when enough ready images can share a forward. Heterogeneous deadlines create a tension: choosing the earliest imminent deadline and predicting whether a larger batch can finish may favor immediate small dispatches even under backlog.
+
+We ask whether graph replay and pipelining improve a real detector request path, and whether a service-time feasibility rule improves on-time delivery beyond a tuned batcher. We implement and test the end-to-end path from JPEG bytes to detections, with slots that retain ownership across asynchronous copies and CPU consumption. We compare serial, graph-replayed, pipelined, and compiled execution while holding the visual workload fixed. Finally, we measure paired open-loop serving on three arrival processes and include a matched earliest-deadline-first control. The result is a controlled study of established mechanisms and their interaction on this detector.
+
+\section{Related Work}
+\paragraph{Detection and evaluation.}
+DETR formulates detection as set prediction with a fixed set of learned queries~\cite{carion2020detr}. We serve the pretrained ResNet-50 checkpoint and evaluate bounding boxes using COCO~\cite{lin2014coco}. Our fixed resolution, calibration split, and held-out AP define a deployment comparison within this study.
+
+\paragraph{Inference serving.}
+Clipper uses adaptive batching and prediction caching for low-latency online serving~\cite{crankshaw2017clipper}. Clockwork uses execution profiles, batch queues, and latest-start calculations to schedule predictable GPU inference~\cite{gujarati2020clockwork}. Nexus schedules image DNN invocations for cluster-scale video analysis~\cite{shen2019nexus}. InferLine uses stage-level profiles to provision and scale prediction pipelines~\cite{crankshaw2020inferline}. These systems establish the use of batching, predicted service time, and pipeline-level measurement. Our work studies these choices in a local, single-detector path and includes a same-executor queue-order control. Triton's dynamic batching likewise exposes maximum wait and preferred sizes~\cite{nvidia_triton}. Our FIFO timer is implemented in the experimental harness.
+
+\paragraph{Execution.}
+CUDA Graph replay fixes the captured operation graph and the addresses it uses~\cite{pytorch_cuda}. TorchInductor compiles model execution and can change kernel fusion and arithmetic ordering~\cite{ansel2024pytorch}. We evaluate these execution paths under the same preprocessing and output contract, including compile with automatic CUDA Graphs disabled.
+
+\section{Runtime Design}
+\label{sec:design}
+
+\subsection{Visual Input and Output Contract}
+Each request carries an image ID, a unique request ID, a scheduled arrival, and an absolute deadline. A CPU worker decodes the JPEG and uses the checkpoint's normalization. Aspect-preserving resize targets a 480-pixel short edge subject to a 640-pixel long-edge cap. Right and bottom padding to $640{\times}640$ yields static input shapes and an explicit pixel mask. The mask is carried into the model on every path. The CPU postprocessor removes the no-object class, maps labels to COCO category IDs, and converts boxes using the official processor with original image height and width. Contract checks cover padded and valid pixels, category IDs and an analytically known decoded box.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{runtime.pdf}
+    \caption{A request moves through CPU image handling, scheduling, and the GPU executor. Blue marks host work and green marks device-stream stages. The output slot stays live until CPU box decoding ends.}
+    \label{fig:runtime}
+\end{figure}
+
+\subsection{Graph Buckets and Slot Ownership}
+Figure~\ref{fig:runtime} shows the request path. The executor uses bucket sizes $\{1,2,4,8\}$. It packs each dispatched batch into the smallest fitting bucket and fills unused lanes by repeating a valid image and mask. The stored request IDs and real lane count govern completion and output decoding. Two slots per bucket own separate pinned host tensors and device tensors for pixels, masks, logits, and boxes. In the graph path, each slot has its own full-forward capture and private graph pool. The initialized model weights are shared.
+
+One compute stream executes the model. A host-to-device (H2D) event gates forward, and a forward-completion event gates the device-to-host (D2H) copy. An output-ready event gates CPU access. The scheduler releases a slot after decoding all its real lanes, which protects captured addresses and the contents being consumed by the CPU. The pipeline can have one executing batch and one locked successor. Submitted work retains its inputs and order when a tighter deadline enters the ready queue. Event queries let the serving loop progress asynchronously.
+
+\subsection{Batch Formation}
+FIFO orders requests by ready time with arrival and request ID as tie-breakers. Its fixed timer is anchored to the oldest ready request. It dispatches when the configured maximum fills or the timer expires, including immediate dispatch at zero wait.
+
+The deadline-aware policy (D0) orders ready requests by earliest deadline, then arrival time and request ID. For each prefix of size $n$, let $b(n)$ be its smallest fitting bucket, $R_b$ the calibrated p95 time from dispatch to CPU-ready results for bucket $b$, and $G(t)$ the estimated remaining time of submitted work. It tests
+\begin{equation}
+  \widehat F_t(n)=t+G(t)+R_{b(n)}\leq d_{\min},
+  \label{eq:feasibility}
+\end{equation}
+where $d_{\min}$ is the first ready deadline. A submitted batch contributes its full $R_b$ until its forward-start event is first observed by the host at time $o$. After that observation, its contribution is $\max(0,R_b-(t-o))$. The estimate relies on observed events and includes dispatch-side work in $R_b$.
+
+D0 selects the feasible prefix maximizing $n/R_{b(n)}$, breaking ties by predicted finish time and then bucket size. When no prefix qualifies, it dispatches the earliest-deadline request in bucket one. If the next larger bucket is currently underfilled, D0 may wait until the earlier of the oldest-ready timer and $d_{\min}-G(t)-R_{\rm next}$. A new arrival can trigger reevaluation within that absolute bound. Expiration leaves requests eligible under all policies.
+
+\section{Experimental Protocol}
+\label{sec:protocol}
+\begin{table}[t]
+    \centering
+    \small
+    \begin{tabular}{@{}llllr@{}}
+    \toprule
+    ID & Forward & Execution & Ready order & $B/\tau$ \\
+    \midrule
+    E0 & Eager & Pageable, serial & FIFO & 1/0 \\
+    E1 & Eager & Pinned, serial & FIFO & 1/0 \\
+    G0 & Graph & Pinned, serial & FIFO & 1/0 \\
+    P0 & Graph & Pipelined & FIFO & 1/0 \\
+    R0 & Eager & Pipelined & FIFO & 8/2 \\
+    F0 & Graph & Pipelined & FIFO & 4/0 \\
+    A0 & Graph & Pipelined & EDF & 4/0 \\
+    D0 & Graph & Pipelined & EDF + feasibility & 8/1 \\
+    C0 & Inductor & Pipelined & FIFO & 8/0 \\
+    \bottomrule
+    \end{tabular}
+    \caption{Execution and scheduler controls. $B$ is the maximum batch and $\tau$ is the wait bound in milliseconds. A0 shares F0's executor and timer and changes the ready order.}
+    \label{tab:policies}
+\end{table}
+
+\paragraph{Hardware and frozen inputs.}
+Formal timing ran on a complete H800 PCIe with 114 SMs and 85.02 GB of visible memory, on a host with 48 physical Intel Xeon Gold 6342 cores. The stack used PyTorch 2.14.0+cu130, CUDA 13.0 and Transformers 4.46.3. We fixed the \texttt{facebook/detr-resnet-50} checkpoint and processor at revision \texttt{70120ba84d68ca1211e007c4fb61d0cd5424be54}. The runtime checked physical GPU identity and CUDA device properties. An earlier calibration attempt on a MIG partition was excluded before the held-out phase. Four interrupted formal timing attempts due to shared GPU activity were retained in the audit and excluded from the valid matrix.
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{detection_examples.png}
+    \caption{Pretrained DETR outputs on COCO calibration images in original-image coordinates. A score threshold of 0.7 is used only for visualization. Left to right, the source photographs are \href{https://www.flickr.com/photo.gne?id=8106346966}{350679} (\href{https://creativecommons.org/licenses/by-nc-sa/2.0/}{CC BY-NC-SA 2.0}), \href{https://www.flickr.com/photo.gne?id=3588308808}{328430} (\href{https://creativecommons.org/licenses/by-nc/2.0/}{CC BY-NC 2.0}), and \href{https://www.flickr.com/photo.gne?id=4661821477}{62353} (CC BY-NC-SA 2.0). Overlays add predicted classes, scores, and boxes.}
+    \label{fig:examples}
+\end{figure*}
+
+\paragraph{Calibration and comparison.}
+Starting with numerically sorted COCO 2017 validation image IDs, we used NumPy PCG64 with seed 20261008 to permute the 5,000 images, assigning 1,000 to calibration and 4,000 to held-out evaluation. A BF16 bucket-two calibration AP drift of $-0.111329$ percentage points exceeded the 0.1-point cross-bucket quality tolerance. We froze FP32, TF32 disabled, eager attention, and a limit of eight CPU preprocessing workers for the parallel policies. The serial controls allow one request through the CPU--GPU path at a time.
+
+Table~\ref{tab:policies} summarizes the controls. The fixed-wait policies search batch maxima $\{1,2,4,8\}$ and waits $\{0,1,2\}$ ms on calibration traffic. D0 searches the same wait bounds and uses $R_1,R_2,R_4,R_8$ of 10.473, 16.957, 30.057, and 56.690 ms. The calibration selects for deadline success, with p95 and smaller batch size breaking ties for the FIFO candidates. The split, runtime, service table, deadlines, and scheduler parameters are frozen before held-out runs.
+
+\paragraph{Arrivals and deadlines.}
+Requests replay compressed COCO images already cached in RAM. Every arrival runs decoding and the detector, including repeated images. The endpoint is a CPU-ready result in the same local harness. Disk, networking, and camera capture are outside the timing scope. The three synthetic open-loop arrivals are periodic, Poisson, and bursty. A one-second burst cycle draws Poisson arrivals at $5\lambda$ for its first 200 ms and has no arrivals in the remaining 800 ms. Each arrival process uses rates $\{0.3,0.6,0.9,1.1\}\lambda_{\mathrm{ref}}$. The calibration backlog measurement for an initially tuned F0 yields $\lambda_{\mathrm{ref}}=167.555$ requests/s, shared by all policies. The E1 serial pilot p95 of 32.409 ms sets relative deadlines at $2$, $4$, or $8$ times that value, assigned independently of image identity with probabilities 50\%, 30\%, and 20\%. The resulting deadlines are 64.818, 129.637, and 259.273 ms.
+
+Each run warms for 10 s, measures a 60 s arrival window, and drains for up to 30 s. Warmup work can carry over. The cap is 512 pending requests, with the newest arrival rejected on overflow. Seeds 17, 42, and 2026 fix arrival times, image IDs and deadlines, and the matched policies replay the same traces. A separate process submits requests without waiting for completions. Its largest per-run p99 scheduling lag in the accepted matrix is 0.702 ms.
+
+\paragraph{Metrics.}
+Take $\mathcal{I}$ to be all measurement-window arrivals. For $i\in\mathcal{I}$, let $a_i$ denote its scheduled arrival, $c_i$ the timestamp when its corresponding detection result becomes available, and $d_i$ its deadline. Let $Y_i=1$ only for a successful result with $c_i\leq d_i$. We report
+\begin{equation}
+  \mathrm{SLO\ success}=\frac{\sum_{i\in\mathcal{I}}Y_i}{|\mathcal{I}|},
+  \qquad
+  \mathrm{goodput}=\frac{\sum_{i\in\mathcal{I}}Y_i}{60\ \mathrm{s}}.
+  \label{eq:metric}
+\end{equation}
+Rejects, late results, failures and unfinished requests remain in $\mathcal{I}$. Latency $c_i-a_i$ is defined for completed requests and is reported with their completion fraction. We aggregate run metrics arithmetically and pair comparisons by trace. Three seeds describe traffic variability for each arrival/load combination. Timing runs are uninstrumented, with separate calibration profiles used to examine mechanisms.
+
+\section{Results}
+
+\subsection{Held-Out Detection Quality}
+\begin{table}[t]
+    \centering
+    \small
+    \begin{tabular}{lrrrr}
+    \toprule
+    Backend & AP & AP$_{50}$ & AP$_{75}$ & Max $|\Delta\mathrm{AP}|$ \\
+    \midrule
+    Eager & 36.312 & 56.329 & 37.476 & 0.000112 \\
+    Graph & 36.312 & 56.329 & 37.476 & 0.000112 \\
+    Inductor & 36.312 & 56.329 & 37.476 & 0.000010 \\
+    \bottomrule
+    \end{tabular}
+    \caption{COCO bounding-box AP on all 4,000 held-out images per backend and bucket. AP columns agree at the shown precision across all four buckets. The final column gives maximum absolute AP drift in percentage points against FP32 eager batch one.}
+    \label{tab:quality}
+\end{table}
+
+We independently run COCOeval on all held-out images for each backend and bucket, for 12 evaluations. COCOeval uses IoU thresholds from 0.50 to 0.95 for AP. We retain all 100 queries for ranking after excluding the no-object class and use no additional suppression. Table~\ref{tab:quality} shows AP consistency under a common visual contract. Eager batch-one AP for small, medium, and large objects is 12.041, 38.624, and 59.573, respectively. Offline quality includes images whose online requests were rejected or late. Figure~\ref{fig:examples} shows the detector's output on three calibration images.
+
+Graph replay exactly matches tested same-bucket eager logits and normalized boxes in a 1,000-request stress test with mixed images, partial batches, delayed output consumption, and reversed independent slot order. Allocated device memory stays constant after initial warmup. Compiled execution failed the initial strict raw FP32 check. Before held-out evaluation we adopted a calibration bound of 0.01 maximum absolute logit error and a normalized box tolerance derived from a 0.5-pixel corner displacement at the largest calibration side. The subsequent slot test recorded maximum absolute errors of 0.003231 for logits and 0.000351 for normalized boxes. The compiled path also passed the independent AP gate.
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{serving.pdf}
+    \caption{End-to-end serving for the five pipelined methods on the common rate grid. Lines show three-seed means and shading shows seed minima and maxima. Top to bottom: on-time completions per second, completed-request p95 latency on a log scale, and the fraction of all offered requests completed.}
+    \label{fig:serving}
+\end{figure*}
+
+\subsection{Deadline-Aware Batching}
+\begin{table}[t]
+    \centering
+    \small
+    \begin{tabular}{lrrrr}
+    \toprule
+    Policy & Goodput & SLO (\%) & Complete (\%) & Batch \\
+    \midrule
+    P0 & 19.712 & 28.15 & 82.29 & 1.000 \\
+    R0 & 9.395 & 14.08 & 88.54 & 6.113 \\
+    F0 & \textbf{33.955} & \textbf{38.87} & 97.71 & 2.832 \\
+    C0 & 20.027 & 25.34 & \textbf{98.25} & 5.399 \\
+    D0 & 19.580 & 27.48 & 82.07 & 1.027 \\
+    \bottomrule
+    \end{tabular}
+    \caption{Means across the 36 shared arrival, load, and seed settings for parallel policies. Goodput is requests/s. Batch is the per-run mean number of real lanes in completed measurement-cohort batches, averaged across runs.}
+    \label{tab:main}
+\end{table}
+
+The formal matrix consists of 252 main runs, 36 compiled-baseline runs, and 12 matched EDF controls. Across the 36 shared settings, D0 delivers 19.580 on-time requests/s against 33.955 for tuned F0, a paired difference of $-14.375$ requests/s ($-42.3\%$). D0 trails in 24 pairs, ties in nine, and leads in three. The largest observed positive difference is 0.383 requests/s. Table~\ref{tab:main} and Fig.~\ref{fig:serving} show that the gap grows with queue pressure. At periodic $0.3\lambda_{\mathrm{ref}}$, both complete all arrivals and goodput differs by 0.122 requests/s. At periodic $0.9\lambda_{\mathrm{ref}}$, F0 reaches 72.444 requests/s and D0 reaches zero, with completion fractions of 100\% and 74.59\%, respectively. Under bursts, F0's mean goodput drops to 16.367 requests/s even at $0.3\lambda_{\mathrm{ref}}$.
+
+C0 finishes a higher fraction of the offered cohort than F0 when averaged across the grid, but fewer requests finish within their deadlines. At Poisson $1.1\lambda_{\mathrm{ref}}$, C0 gives 2.211 requests/s and F0 gives zero. Their ordering therefore depends on workload and metric. The paired D0--C0 mean difference is $-0.448$ requests/s and is descriptive.
+
+\begin{table}[t]
+    \centering
+    \small
+    \begin{tabular}{llrrrr}
+    \toprule
+    Arrival & Load & F0 & A0 & D0 & C0 \\
+    \midrule
+    Poisson & 0.9 & 56.539 & 53.639 & 0.000 & 24.422 \\
+    Poisson & 1.1 & 0.000 & 0.000 & 0.000 & 2.211 \\
+    Burst   & 0.9 & 9.733 & 5.544 & 0.000 & 4.439 \\
+    Burst   & 1.1 & 0.000 & 0.000 & 0.000 & 0.000 \\
+    \bottomrule
+    \end{tabular}
+    \caption{Goodput (requests/s) for the matched high-load EDF control, averaged over three seeds per row. Load is $\lambda/\lambda_{\rm ref}$.}
+    \label{tab:edf}
+\end{table}
+
+\paragraph{Queue order and service feasibility.}
+On the 12 traces shared with A0, F0 and A0 realize similar mean occupancies (3.781 and 3.786) with average goodputs of 16.568 and 14.796 requests/s, respectively. D0 runs at occupancy 1.000 and zero on-time goodput on these same traces (Tab.~\ref{tab:edf}). Its completion ratio averages 62.29\%, compared with 94.84\% for F0 and 94.25\% for A0. Across the main grid, the mean of per-run median ready-queue waits is 2,340 ms for D0 and 709 ms for F0.
+
+The feasibility rule couples every candidate prefix to its earliest deadline. As ready-queue delay grows, slack shrinks. A small bucket can satisfy Eq.~\ref{eq:feasibility} when a larger one cannot, and the fallback also uses bucket one. This gives a mechanism for a feedback loop between low occupancy and further backlog. The occupancy breakdown is consistent with this explanation. D0 and A0 also differ in the allowed batch maximum and waiting rule, and queue order, locked prefetch, and host variability can interact. A causal estimate for each component would require additional controls.
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{execution.pdf}
+    \caption{Batch-one execution ablation, expressed as the completion fraction of all offered requests. The series share the same traces and load reference. Shading shows seed ranges. The lowest rate already exceeds the calibrated E1 serial capacity.}
+    \label{fig:execution}
+\end{figure*}
+
+\subsection{Execution and Profile Evidence}
+\begin{table}[t]
+    \centering
+    \small
+    \begin{tabular}{lrrrr}
+    \toprule
+    ID & H2D & Forward & Done (\%) & Goodput \\
+    \midrule
+    E0 & 0.890 & 24.979 & 19.48 & 0.000 \\
+    E1 & 0.343 & 24.982 & 20.31 & 0.000 \\
+    G0 & 0.382 & 8.558 & 31.81 & 0.000 \\
+    P0 & 0.380 & 8.576 & 82.29 & 19.712 \\
+    \bottomrule
+    \end{tabular}
+    \caption{Execution ablation over 36 matched settings. Stage columns show means of per-run, deduplicated completed-batch medians in milliseconds. Completion uses all offered requests and goodput is requests/s.}
+    \label{tab:execution}
+\end{table}
+
+\paragraph{Serial versus pipelined execution.}
+The serial calibration pilot measures median E0/E1 H2D of 0.820/0.338 ms and p95 request latencies of 33.240/32.409 ms. E1's median CPU preprocessing is 11.909 ms and its device forward span is 15.718 ms. In the separate GPU-resident batch-one microbenchmark, p95 forward is 15.517 ms for eager, 8.583 ms for graph, and 7.912 ms for Inductor. Forward spans include possible submission gaps, and this microbenchmark starts with resident inputs.
+
+Table~\ref{tab:execution} and Fig.~\ref{fig:execution} show the end-to-end impact. G0 reduces the recorded forward span and completes 31.81\% of offered requests, compared with E1's 20.31\%. The pipelined P0 keeps a similar batch-one forward span to G0 and completes 82.29\% with 19.712 on-time requests/s. This contrast includes CPU concurrency and overlap across execution stages. The lowest formal arrival rate is 50.267 requests/s, above the 33.663 requests/s calibrated serial E1 capacity. The zero on-time goodput for the serial methods describes their overloaded measured grid. It leaves serial behavior below capacity to the calibration pilots.
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.85\textwidth]{profile_P0_timeline.png}
+    \caption{A 100\,ms excerpt from a separate high-load P0 CUDA trace. Copy activity can intersect kernel activity on another stream. Percentages in the text use the full trace's copy durations.}
+    \label{fig:timeline}
+\end{figure*}
+
+\paragraph{Overlap and kernel profile.}
+Correlated Torch profiles replay calibration images separately from formal timing. At loads 0.3 and 1.1, 45.42\% and 65.45\% of P0 copy duration intersects kernel activity, compared with 0\% at both rates for serial E1. Figure~\ref{fig:timeline} illustrates P0 overlap. These fractions use summed copy durations as the denominator. In the serial E1 pilot, copy durations are small relative to preprocessing and forward, so the timings give limited evidence for a transfer-bandwidth bottleneck.
+
+A separate Nsight Systems trace with graph-node tracing attributes 30.0\%, 13.5\%, and 6.3\% of accumulated kernel time to three cuDNN FP32 convolution symbols. An Nsight Compute sample of one calibration batch-one instance of the leading symbol reports 20.672\,$\mu$s duration, 59.682\% SM throughput relative to peak sustained, and 25.507\% active warps relative to peak sustained. These counters characterize the selected kernel instance. Queueing, host work, and request wall time have separate measurement scopes.
+
+\paragraph{Setup and memory cost.}
+Capture and warmup for eight graph slots take 0.815 s and their pinned host storage totals 235.47 MiB. The calibration process holds both eager and graph executors and reports 0.748 GiB device allocated, 1.627 GiB peak allocated, and 6.004 GiB reserved. These allocator totals include the co-resident executors. The Inductor executor records 15.118 s initialization in the compatibility run. Formal timing reuses initialized executors.
+
+\section{Limitations and Reproducibility}
+This comparison covers one pretrained detector, one fixed input resolution and precision, and one full H800 PCIe. COCO validation replay preserves real image content while arrival processes and deadlines are synthetic. The repeated image pool, RAM-cached compressed inputs, and in-process endpoint limit what can be inferred about networked services or live video. The common load grid is anchored to F0 and excludes unsaturated serial-arrival comparisons. The feasibility rule uses one percentile per bucket and a coarse residual estimate for submitted work. The EDF control varies queue order with the timer held fixed, while the D0 contrast jointly changes feasibility, maximum batch, and waiting. Three seeds per arrival/load pair support descriptive ranges and paired differences.
+
+Reproduction reconstructs the COCO split, checks model and image identities, calibrates on 1,000 images, freezes the runtime settings, and evaluates both detection quality and the shared open-loop traces. A fresh environment with the pinned dependencies and an idle full H800 can execute \texttt{scripts/reproduce.sh}. The evidence verifier checks the 300 case identities, cohort arithmetic, common trace hashes, all 12 quality records, profiling provenance, and frozen runtime hashes using the small published artifacts. The project records failed attempts separately from accepted timing runs.
+
+\section{Conclusion}
+On one H800, CUDA Graph replay shortens DETR's batch-one device forward span, and a two-slot pipeline with concurrent preprocessing increases completion under the measured load. Held-out AP stays within 0.000112 percentage points of the eager reference. The deadline-feasibility heuristic produces predominantly single-request batches and 42.3\% lower mean on-time goodput than tuned graph FIFO. For this workload, batch occupancy, completion fractions, and separately measured vision quality are necessary to interpret the latency curves and choose a serving policy.
+
+\section*{LLM Usage Statement}
+OpenAI Codex assisted with runtime implementation and debugging, analysis and figure-generation code, and drafting and typesetting the manuscript across sections. The empirical claims and plots derive from the recorded H800 runs and COCO evaluations. The detection illustrations use real COCO photographs with model-generated detection overlays.
+
+{\small
+\bibliographystyle{ieeenat_fullname}
+\bibliography{references}
+}
+
+\end{document}
